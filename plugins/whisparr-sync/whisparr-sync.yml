@@ -15,6 +15,10 @@ tasks:
     description: Check Whisparr and send an optional heartbeat to Core and Uptime Kuma
     defaultArgs:
       mode: health
+  - name: "Drain SmutWorks Reporting Backlog"
+    description: Send queued Core reports without starting a Whisparr sync.
+    defaultArgs:
+      mode: core-reports
   - name: "Sync All Scenes to Whisparr"
     description: Syncs all the scenes in the database to Whisparr
     defaultArgs:

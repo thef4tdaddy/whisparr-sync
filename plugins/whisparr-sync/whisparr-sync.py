@@ -107,31 +107,120 @@ class CoreReporter:
             return
         self.flush()
 
-    def flush(self):
-        if time.monotonic() < self.next_send:
+    def post(self, session, url, data):
+        with session.post(
+            url, data=data, headers={"Authorization": f"Bearer {self.token}",
+                                     "Content-Type": "application/json"},
+            timeout=(0.5, 0.75), allow_redirects=False,
+        ) as response:
+            status = response.status_code
+            try:
+                body = response.json() if status == 200 else {}
+            except ValueError:
+                body = {}
+        return status, body
+
+    def quarantine(self, path, reason):
+        directory = self.directory / "quarantine"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        path.replace(directory / f"{reason}-{path.name}")
+        logger.warning("Core report retained for review (%s): %s", reason, path.name)
+
+    def deliver(self, session, paths, deadline):
+        valid = []
+        for path in paths:
+            try:
+                event = json.loads(path.read_bytes())
+                if not isinstance(event, dict) or not isinstance(event.get("event_id"), str):
+                    raise ValueError
+            except ValueError:
+                self.quarantine(path, "invalid-json")
+                continue
+            valid.append((path, event))
+        if not valid:
+            return 0
+
+        status, body = self.post(session, self.endpoint + "/batch",
+                                 json.dumps([event for _, event in valid]).encode())
+        if status == 200:
+            expected = [event["event_id"] for _, event in valid]
+            if body.get("accepted") is not True or [
+                row.get("event_id") for row in body.get("events", []) if isinstance(row, dict)
+            ] != expected:
+                raise ValueError("Core did not acknowledge the complete batch")
+            for path, _ in valid:
+                path.unlink()
+            return len(valid)
+        if status not in {404, 409, 413, 422}:
+            raise OSError(f"Core returned HTTP {status}")
+        accepted = 0
+        for path, event in valid:
+            if time.monotonic() >= deadline:
+                break
+            status, body = self.post(session, self.endpoint, json.dumps(event).encode())
+            if status == 200 and body.get("accepted") is True and body.get("event_id") == event["event_id"]:
+                path.unlink()
+                accepted += 1
+            elif status in {409, 413, 422}:
+                self.quarantine(path, f"http-{status}")
+            else:
+                raise OSError(f"Core did not accept event (HTTP {status})")
+        return accepted
+
+    def progress(self, session):
+        pending = sorted(self.directory.glob("*.json"))
+        oldest = None
+        if pending:
+            try:
+                oldest = json.loads(pending[0].read_bytes()).get("occurred_at")
+            except (OSError, AttributeError, ValueError):
+                pass
+        last = self.directory / "last-delivery"
+        payload = {
+            "instance": self.instance, "pending": len(pending),
+            "quarantined": sum(1 for _ in (self.directory / "quarantine").glob("*.json")),
+            "oldest_at": oldest,
+            "last_delivery_at": last.read_text() if last.is_file() else None,
+        }
+        status, _ = self.post(session, self.endpoint.removesuffix("/events") + "/reporting/whisparr-sync",
+                              json.dumps(payload).encode())
+        if status not in {200, 404}:
+            raise OSError(f"Core could not store backlog progress (HTTP {status})")
+
+    def flush(self, budget=1.5, *, show_progress=False):
+        if not self.endpoint or time.monotonic() < self.next_send:
             return
         try:
+            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             with (self.directory / "send.lock").open("a") as lock:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     return
-                with requests.Session() as session:
-                    session.trust_env = False
-                    deadline = time.monotonic() + 1.5
-                    for path in sorted(self.directory.glob("*.json")):
-                        if time.monotonic() >= deadline:
-                            break
-                        with session.post(
-                            self.endpoint, data=path.read_bytes(),
-                            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
-                            timeout=(0.5, 0.75), allow_redirects=False, stream=True,
-                        ) as response:
-                            if not 200 <= response.status_code < 300:
-                                self.next_send = time.monotonic() + 30
-                                logger.warning("SmutWorks Core returned HTTP %s; reports kept for retry", response.status_code)
+                # Hook processes are independent. Persist the retry window for scheduled runs.
+                retry = self.directory / "retry-at"
+                if retry.is_file() and float(retry.read_text()) > time.time():
+                    return
+                try:
+                    with requests.Session() as session:
+                        session.trust_env = False
+                        deadline = time.monotonic() + budget
+                        paths = sorted(self.directory.glob("*.json"))
+                        if len(paths) > 25:
+                            paths = paths[-5:] + paths[:-5]
+                        for start in range(0, len(paths), 25):
+                            if time.monotonic() >= deadline:
                                 break
-                        path.unlink()
+                            if self.deliver(session, paths[start:start+25], deadline):
+                                (self.directory / "last-delivery").write_text(
+                                    datetime.now(timezone.utc).isoformat()
+                                )
+                        if show_progress:
+                            self.progress(session)
+                        retry.unlink(missing_ok=True)
+                except (OSError, ValueError):
+                    retry.write_text(str(time.time() + 30))
+                    raise
         except (OSError, ValueError):
             self.next_send = time.monotonic() + 30
             logger.warning("Could not send SmutWorks Core reports; queued reports kept for retry")
@@ -970,6 +1059,10 @@ def main(
     args = StashHelpers.STASH_DATA.get("args") or {}
     if args.get("mode") == "health":
         report_health(config)
+        CoreReporter(config).flush(budget=4, show_progress=True)
+        return
+    if args.get("mode") == "core-reports":
+        CoreReporter(config).flush(budget=20, show_progress=True)
         return
     if bulk:
         logger.debug("Bulk update started")

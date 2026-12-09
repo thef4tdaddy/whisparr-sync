@@ -22,6 +22,16 @@ can pass `scene_id` and `transfer_id` to attach those reports to a Core transfer
 Reports that cannot reach Core are saved under the plugin's `state/core-outbox`
 directory and retried on a later sync. Preserve the state directory across updates.
 
+In Stash, run **Drain SmutWorks Reporting Backlog** to deliver a backlog without
+starting an import. You can schedule this task while recovering a large backlog.
+The health task also attempts a shorter drain. Core 0.2.0 acknowledges bounded
+batches and shows pending, oldest and last-delivery information under Activity.
+The reporter retries server outages, keeps rejected events in
+`state/core-outbox/quarantine`, and starts each large drain with a few recent
+events before working through the older ones. After correcting a quarantined
+event's underlying problem, review its original payload before returning it to
+the outbox. Keep event IDs intact.
+
 ### Optional uptime heartbeat
 
 In Stash, run or schedule **Report SmutWorks Health**. It checks that Stash can

@@ -321,12 +321,16 @@ def test_core_reports_commands_and_registered_path(tmp_path, monkeypatch):
     received = []
 
     def accept(_, url, *, data, headers, allow_redirects, **kwargs):
-        assert url == 'http://core:8794/v1/events'
+        assert url == 'http://core:8794/v1/events/batch'
         assert headers['Authorization'] == 'Bearer reporter-secret'
         assert allow_redirects is False
-        received.append(json.loads(data))
+        batch = json.loads(data)
+        received.extend(batch)
         response = sync.requests.Response()
         response.status_code = 200
+        response._content = json.dumps({
+            "accepted": True, "events": [{"event_id": event["event_id"]} for event in batch],
+        }).encode()
         response._content_consumed = True
         return response
 
@@ -388,7 +392,7 @@ def test_core_outage_keeps_reports_and_does_not_interrupt_import(tmp_path, monke
     attempted = []
 
     def offline(_, url, *, data, **kwargs):
-        attempted.append(json.loads(data)['event_id'])
+        attempted.append(json.loads(data)[0]['event_id'])
         raise sync.requests.ConnectionError('Core unavailable')
 
     monkeypatch.setattr(sync.requests.Session, 'post', offline)
@@ -402,13 +406,18 @@ def test_core_outage_keeps_reports_and_does_not_interrupt_import(tmp_path, monke
     delivered = []
 
     def online(_, url, *, data, **kwargs):
-        delivered.append(json.loads(data))
+        batch = json.loads(data)
+        delivered.extend(batch)
         response = sync.requests.Response()
         response.status_code = 200
+        response._content = json.dumps({
+            "accepted": True, "events": [{"event_id": event["event_id"]} for event in batch],
+        }).encode()
         response._content_consumed = True
         return response
 
     monkeypatch.setattr(sync.requests.Session, 'post', online)
+    (tmp_path / "core-outbox" / "retry-at").write_text("0")
     sync.CoreReporter(config).flush()
     assert delivered == queued
     assert not list((tmp_path / 'core-outbox').glob('*.json'))
@@ -450,3 +459,46 @@ def test_health_reports_to_kuma_even_when_core_is_unavailable(tmp_path, monkeypa
     assert report['latency_ms'] == calls[2][2]['params']['ping']
     assert calls[1][2]['headers'] == {'Authorization': 'Bearer whisparr-reporter'}
     assert 'headers' not in calls[2][2]
+
+
+def test_core_backlog_drain_batches_live_events_and_quarantines_rejected_report(tmp_path, monkeypatch):
+    config = interface(tmp_path, Server()).config.model_copy(update={
+        "SMUTWORKS_CORE_URL": "http://core:8794", "SMUTWORKS_CORE_TOKEN": "reporter-secret",
+    })
+    monkeypatch.delenv("SMUTWORKS_CORE_TOKEN", raising=False)
+    monkeypatch.delenv("SMUTWORKS_CORE_TOKEN_FILE", raising=False)
+    reporter = sync.CoreReporter(config)
+    reporter.directory.mkdir()
+    bad_id = "19"
+    for number in range(6000):
+        (reporter.directory / f"{number:06d}-{number}.json").write_text(json.dumps({
+            "source": "whisparr-sync", "event_id": str(number), "occurred_at": "2025-01-01T00:00:00Z",
+        }))
+    accepted = []
+    progress = []
+
+    def post(session, url, data):
+        payload = json.loads(data)
+        if url.endswith("/reporting/whisparr-sync"):
+            progress.append(payload)
+            return 200, {"accepted": True}
+        if isinstance(payload, list):
+            ids = [row["event_id"] for row in payload]
+            assert len(ids) <= 25
+            if bad_id in ids:
+                return 422, {}
+            accepted.extend(ids)
+            return 200, {"accepted": True, "events": [{"event_id": id} for id in ids]}
+        event_id = payload["event_id"]
+        if event_id == bad_id:
+            return 422, {}
+        accepted.append(event_id)
+        return 200, {"accepted": True, "event_id": event_id}
+
+    monkeypatch.setattr(reporter, "post", post)
+    reporter.flush(20, show_progress=True)
+    assert accepted[:5] == ["5995", "5996", "5997", "5998", "5999"]
+    assert len(set(accepted)) == len(accepted) == 5999
+    assert len(list((reporter.directory / "quarantine").glob("*.json"))) == 1
+    assert progress[0]["pending"] == 0 and progress[0]["quarantined"] == 1
+    assert progress[0]["last_delivery_at"]
