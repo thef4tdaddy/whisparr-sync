@@ -33,6 +33,10 @@ class PluginConfig(BaseModel):
     COMMAND_POLL_INTERVAL: float = Field(default=1, gt=0)
     STATE_DIRECTORY: Path = Path(__file__).parent / "state"
 
+    DUPLICATE_INCOMING_ROOT: Optional[Path] = None
+    DUPLICATE_LIBRARY_ROOT: Optional[Path] = None
+    DUPLICATE_DELETE_ENABLED: bool = False
+
     SMUTWORKS_CORE_URL: str = ""
     SMUTWORKS_CORE_TOKEN: str = Field(default="", repr=False)
     SMUTWORKS_STASH_INSTANCE: str = "solo"

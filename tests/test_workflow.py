@@ -502,3 +502,198 @@ def test_core_backlog_drain_batches_live_events_and_quarantines_rejected_report(
     assert len(list((reporter.directory / "quarantine").glob("*.json"))) == 1
     assert progress[0]["pending"] == 0 and progress[0]["quarantined"] == 1
     assert progress[0]["last_delivery_at"]
+
+
+def duplicate_fixture(tmp_path):
+    server = Server()
+    incoming = tmp_path / "incoming" / "clip.mkv"
+    existing = tmp_path / "library" / "final.mkv"
+    for file, content in ((incoming, b"incoming"), (existing, b"registered")):
+        file.parent.mkdir()
+        file.write_bytes(content)
+    api = interface(tmp_path / "state", server)
+    api.config = api.config.model_copy(update={
+        "DUPLICATE_INCOMING_ROOT": incoming.parent,
+        "DUPLICATE_LIBRARY_ROOT": existing.parent,
+        "DUPLICATE_DELETE_ENABLED": True,
+        "PATH_MAPPING": {"/library": str(existing.parent)},
+    })
+    api.stash_scene = sync.StashSceneModel(
+        id=42, files=[{"path": str(incoming), "height": 1080}],
+        stash_ids=[{"endpoint": "https://stashdb.org/graphql", "stash_id": "scene-id"}],
+    )
+    server.files = [{"id": 99, "movieId": 10, "path": "/library/final.mkv", "size": 10,
+                     "quality": {"quality": {"name": "WEB 1080p"}}}]
+    return api, server, incoming, existing
+
+
+def test_duplicate_is_persisted_without_import_rename_or_upgrade(tmp_path):
+    api, server, incoming, existing = duplicate_fixture(tmp_path)
+    reported = []
+    api.report_duplicate = reported.append
+    assert api.process_scene() == "Duplicate"
+    assert posted(server) == []
+    assert incoming.is_file() and existing.is_file()
+    resumed = sync.WhisparrInterface(api.config, api.stash_scene, server,
+                                     report_duplicate=reported.append)
+    assert resumed.process_scene() == "Duplicate"
+    assert reported[0] == reported[1]
+    assert reported[0]["incoming_quality"] == "1080p"
+
+
+def test_missing_library_media_holds_incoming_without_mutation(tmp_path):
+    api, server, incoming, existing = duplicate_fixture(tmp_path)
+    existing.unlink()
+    with pytest.raises(sync.DuplicateReview, match="Could not verify"):
+        api.process_scene()
+    assert not posted(server) and incoming.is_file()
+
+
+def test_monitor_record_without_files_remains_on_normal_import_path(tmp_path, monkeypatch):
+    api, server, incoming, existing = duplicate_fixture(tmp_path)
+    server.files = []
+    calls = []
+
+    def import_file():
+        calls.append("import")
+        server.files = [{"id": 99, "movieId": 10, "path": "/library/final.mkv"}]
+
+    monkeypatch.setattr(api, "import_stash_file", import_file)
+    api.process_scene()
+    assert calls == ["import"]
+
+
+def test_ambiguous_scene_cannot_be_imported_or_queued_for_cleanup(tmp_path):
+    api, server, incoming, existing = duplicate_fixture(tmp_path)
+    api.stash_scene.stash_ids.append({"endpoint": "https://stashdb.org/graphql", "stash_id": "other"})
+    with pytest.raises(sync.WhisparrError, match="one StashDB ID"):
+        api.process_scene()
+    assert not server.calls and incoming.is_file()
+
+
+def test_cleanup_is_idempotent_across_restart_and_only_removes_incoming(tmp_path):
+    api, _, incoming, existing = duplicate_fixture(tmp_path)
+    cases = []
+    api.report_duplicate = cases.append
+    api.process_scene()
+    case = cases[0]
+    manager = sync.DuplicateImports(api.config)
+    manager.delete(case, lambda _: None)
+    saved = json.loads((manager.directory / (case["id"] + ".json")).read_text())
+    assert saved["state"] == "deleted"
+    manager = sync.DuplicateImports(api.config)
+    manager.delete(saved, lambda _: pytest.fail("A completed cleanup should not run again"))
+    assert not incoming.exists() and existing.read_bytes() == b"registered"
+
+
+def test_cleanup_holds_changed_and_shared_incoming_files(tmp_path):
+    api, _, incoming, existing = duplicate_fixture(tmp_path)
+    cases = []
+    api.report_duplicate = cases.append
+    api.process_scene()
+    case = cases[0]
+    alias = tmp_path / "shared.mkv"
+    alias.hardlink_to(incoming)
+    manager = sync.DuplicateImports(api.config)
+    with pytest.raises(sync.DuplicateReview, match="shared"):
+        manager.delete(case, lambda _: None)
+    alias.unlink()
+    incoming.write_bytes(b"replacement")
+    with pytest.raises(sync.DuplicateReview, match="changed"):
+        manager.delete(case, lambda _: None)
+    assert incoming.read_bytes() == b"replacement" and existing.read_bytes() == b"registered"
+
+
+def test_cleanup_restores_staged_file_when_second_reference_check_fails(tmp_path):
+    api, _, incoming, existing = duplicate_fixture(tmp_path)
+    cases = []
+    api.report_duplicate = cases.append
+    api.process_scene()
+
+    def verify(_):
+        if not incoming.exists():
+            raise sync.DuplicateReview("Stash now has multiple references")
+
+    with pytest.raises(sync.DuplicateReview, match="multiple references"):
+        sync.DuplicateImports(api.config).delete(cases[0], verify)
+    assert incoming.read_bytes() == b"incoming" and existing.read_bytes() == b"registered"
+
+
+def test_duplicate_report_keeps_stable_event_and_both_local_paths(tmp_path, monkeypatch):
+    api, _, incoming, existing = duplicate_fixture(tmp_path)
+    config = api.config.model_copy(update={
+        "SMUTWORKS_CORE_URL": "http://core:8794", "SMUTWORKS_CORE_TOKEN": "reporter-secret",
+    })
+    monkeypatch.delenv("SMUTWORKS_CORE_TOKEN", raising=False)
+    monkeypatch.delenv("SMUTWORKS_CORE_TOKEN_FILE", raising=False)
+    reporter = sync.CoreReporter(config)
+    monkeypatch.setattr(reporter, "flush", lambda: None)
+    api.report_duplicate = lambda case: reporter.duplicate_report(case, "receipt")
+    api.process_scene()
+    api.process_scene()
+    (path,) = reporter.directory.glob("*.json")
+    payload = json.loads(path.read_text())
+    assert payload["event_id"] == "duplicate:" + payload["duplicate_import"]["id"]
+    assert payload["transfer_id"] == "receipt"
+    assert payload["duplicate_import"]["incoming"]["path"] == str(incoming)
+    assert payload["duplicate_import"]["existing"]["path"] == str(existing)
+
+
+def test_cleanup_rejects_shared_stash_references_before_whisparr_check(tmp_path):
+    api, _, incoming, existing = duplicate_fixture(tmp_path)
+    cases = []
+    api.report_duplicate = cases.append
+    api.process_scene()
+
+    class SharedStash:
+        def find_scene(self, scene_id):
+            assert scene_id == 42
+            return api.stash_scene.model_dump(exclude={"stashdb_endpoint_substr"})
+
+        def find_scenes(self, **kwargs):
+            return 2, [{"id": "42"}, {"id": "43"}]
+
+    with pytest.raises(sync.DuplicateReview, match="shared"):
+        sync.verify_duplicate_for_cleanup(api.config, SharedStash(), cases[0])
+    assert incoming.is_file() and existing.is_file()
+
+
+def test_stash_task_applies_only_the_queued_local_cleanup(tmp_path, monkeypatch):
+    api, server, incoming, existing = duplicate_fixture(tmp_path)
+    config = api.config.model_copy(update={
+        "SMUTWORKS_CORE_URL": "http://core:8794", "SMUTWORKS_CORE_TOKEN": "reporter-secret",
+    })
+    monkeypatch.delenv("SMUTWORKS_CORE_TOKEN", raising=False)
+    monkeypatch.delenv("SMUTWORKS_CORE_TOKEN_FILE", raising=False)
+    cases = []
+    api.report_duplicate = cases.append
+    api.process_scene()
+    case_id = cases[0]["id"]
+    observed = []
+
+    class Stash:
+        def find_scene(self, scene_id):
+            assert scene_id == 42
+            return api.stash_scene.model_dump(exclude={"stashdb_endpoint_substr"})
+
+        def find_scenes(self, **kwargs):
+            return 1, [{"id": "42", "files": [{"path": str(incoming)}]}]
+
+    def post(_, session, url, data):
+        assert url == "http://core:8794/v1/duplicates/poll"
+        payload = json.loads(data)
+        observed.append(payload)
+        return 200, {"cases": [case_id]} if "id" not in payload else {"cases": []}
+
+    interface_type = sync.WhisparrInterface
+    monkeypatch.setattr(sync, "WhisparrInterface",
+                        lambda config, scene: interface_type(config, scene, server))
+    monkeypatch.setattr(sync.StashHelpers, "open_conn", Stash)
+    monkeypatch.setattr(sync.CoreReporter, "post", post)
+    sync.cleanup_duplicates(config)
+    sync.cleanup_duplicates(config)
+    results = [row for row in observed if "result" in row]
+    assert [row["result"] for row in results] == ["deleted", "deleted"]
+    assert all(row["id"] == case_id for row in results)
+    assert not incoming.exists() and existing.read_bytes() == b"registered"
+    assert not posted(server)

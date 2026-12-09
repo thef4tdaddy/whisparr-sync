@@ -1,6 +1,6 @@
 name: Whisparr Sync
 description: Add matched StashDB scene to Whisparr on update
-version: 1.3
+version: 1.4
 exec:
   - python
   - "{pluginDir}/whisparr-sync.py"
@@ -19,6 +19,10 @@ tasks:
     description: Send queued Core reports without starting a Whisparr sync.
     defaultArgs:
       mode: core-reports
+  - name: "Apply Core Duplicate Cleanup"
+    description: Apply explicitly queued Core deletions for verified incoming duplicates.
+    defaultArgs:
+      mode: duplicate-cleanup
   - name: "Sync All Scenes to Whisparr"
     description: Syncs all the scenes in the database to Whisparr
     defaultArgs:

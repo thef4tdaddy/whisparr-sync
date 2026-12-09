@@ -169,3 +169,33 @@ See [modernization notes](docs/modernization.md) for API references and recovery
 
 Upstream does not currently include an explicit license. Contact its author for
 clarification on usage rights.
+
+## Local duplicate review with Core 0.3.0
+
+Upgrade Core before enabling duplicate reporting. Set these top-level keys
+in the plugin's local `config.toml`:
+
+```toml
+DUPLICATE_INCOMING_ROOT = "/stash/incoming"
+DUPLICATE_LIBRARY_ROOT = "/stash/library"
+DUPLICATE_DELETE_ENABLED = false
+```
+
+Use separate local paths as seen by Stash. Map Whisparr paths into the Stash
+container with the existing `PATH_MAPPING`. The verified stored copy must
+be visible beneath the library root. A monitored record with no file still
+uses the regular import flow. A verified duplicate is kept in the incoming
+directory and reported once to Core. Unverifiable files remain for review.
+Use Whisparr's existing workflow for a deliberate upgrade.
+
+For optional deletion, grant the Stash plugin write access only to the
+dedicated local incoming directory and set `DUPLICATE_DELETE_ENABLED = true`.
+Core requires an explicit confirmed decision for each case. Run or schedule
+the Stash task **Apply Core Duplicate Cleanup** to process those decisions.
+The task rechecks the local file signatures, the Whisparr registration, and
+the Stash source scene. It keeps the file if a reference, path, or signature
+has changed. Keep the plugin's `state/` directory across upgrades. If a
+cleanup reports a staged copy, inspect the private
+`.smutworks-duplicate-cleanup` directory under the configured incoming root
+before taking another action. Stash metadata follows its normal library
+maintenance workflow.

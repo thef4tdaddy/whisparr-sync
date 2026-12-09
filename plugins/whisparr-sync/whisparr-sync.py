@@ -9,6 +9,7 @@ import csv
 import json
 import logging
 import os
+import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -22,6 +23,7 @@ import requests
 import tomli
 from config import (PluginConfig, load_config_logging, safe_json_preview,
                     switch_scene_log, truncate_path)
+from duplicate_import import DuplicateImports, DuplicateReview, local_library_path, write_case
 from pydantic import (BaseModel, ConfigDict, Field, ValidationError,
                       computed_field, field_validator)
 from requests.adapters import HTTPAdapter
@@ -74,10 +76,10 @@ class CoreReporter:
         except (OSError, ValueError):
             logger.warning("SmutWorks Core reporting is disabled: check the Core URL, token and Stash instance")
 
-    def emit(self, scene_id, transfer_id, kind, status, message):
+    def emit(self, scene_id, transfer_id, kind, status, message, *, case=None):
         if not self.endpoint:
-            return
-        event_id = uuid4().hex
+            return False
+        event_id = "duplicate:" + case["id"] if case else uuid4().hex
         event = {
             "event_id": event_id,
             "source": "whisparr-sync",
@@ -88,8 +90,25 @@ class CoreReporter:
             "stash_instance": self.instance,
             "scene_id": str(scene_id),
         }
+        if case:
+            event["occurred_at"] = case["occurred_at"]
+            event["duplicate_import"] = {
+                "id": case["id"], "cleanup_allowed": case["cleanup_allowed"],
+                "incoming": {"path": case["incoming"], "size": case["incoming_id"][2],
+                             "quality": case.get("incoming_quality")},
+                "existing": {"path": case["existing"], "size": case["existing_id"][2],
+                             "quality": case["quality"]},
+            }
         if isinstance(transfer_id, str) and 0 < len(transfer_id) <= 200:
             event["transfer_id"] = transfer_id
+        if case:
+            try:
+                write_case(self.directory / f"{case['created_ns']}-{event_id}.json", event)
+            except OSError:
+                logger.warning("Could not save the local duplicate report")
+                return False
+            self.flush()
+            return True
         temporary = None
         try:
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -104,8 +123,24 @@ class CoreReporter:
                 except OSError:
                     pass
             logger.warning("Could not save a SmutWorks Core report")
-            return
+            return False
         self.flush()
+        return True
+
+    def duplicate_report(self, case, transfer_id):
+        if not self.endpoint or case.get("reported"):
+            return
+        path = self.directory.parent / "duplicate-imports" / (case["id"] + ".json")
+        if "transfer_id" not in case:
+            case["transfer_id"] = transfer_id
+            write_case(path, case)
+        if self.emit(
+            case["scene_id"], case["transfer_id"], "import.duplicate", "warning",
+            "Import skipped: the same scene already has a verified local Whisparr library file",
+            case=case,
+        ):
+            case["reported"] = True
+            write_case(path, case)
 
     def post(self, session, url, data):
         with session.post(
@@ -453,6 +488,7 @@ class ManualImportPreviewFile(RetrievedModel):
 
 class StashFile(RetrievedModel):
     path: Optional[Path]
+    height: Optional[int] = None
 
     @field_validator("path", mode="before")
     def to_path(cls, v: Any) -> Optional[Path]:
@@ -460,6 +496,7 @@ class StashFile(RetrievedModel):
 
 
 class StashSceneModel(RetrievedModel):
+    id: Optional[int] = None
     title: str = ""
     tags: List[str] = Field(default_factory=list)
     files: List[StashFile] = Field(default_factory=list)
@@ -478,10 +515,12 @@ class StashSceneModel(RetrievedModel):
 
     @computed_field
     def stashdb_id(self) -> Optional[str]:
-        for sid in self.stash_ids:
-            if self.stashdb_endpoint_substr in sid.get("endpoint", ""):
-                return sid.get("stash_id")
-        return None
+        identifiers = self.stashdb_identifiers()
+        return next(iter(identifiers)) if len(identifiers) == 1 else None
+
+    def stashdb_identifiers(self):
+        return {item["stash_id"] for item in self.stash_ids
+                if item.get("stash_id") and self.stashdb_endpoint_substr in item.get("endpoint", "")}
 
     @computed_field
     def paths(self) -> List[Path]:
@@ -567,6 +606,7 @@ class WhisparrInterface:
         stash_scene: StashSceneModel,
         http_func: Callable[..., Tuple[int, Any]] = http_json,
         report: Optional[Callable[[str, str, str], None]] = None,
+        report_duplicate=None,
     ):
         self.stash_scene: StashSceneModel = stash_scene
         self.whisparr_scene: Optional[WhisparrScene] = None
@@ -581,6 +621,7 @@ class WhisparrInterface:
         self.config: Dict = config
         self.filenames: str = stash_scene.files
         self.report = report or (lambda kind, status, message: None)
+        self.report_duplicate = report_duplicate or (lambda case: None)
 
     def process_scene(self) -> None:
         # Hooks can overlap. Keep the lock for the entire command lifecycle.
@@ -610,11 +651,18 @@ class WhisparrInterface:
             if len(existing) > 1:
                 raise WhisparrError("Multiple Whisparr files exist; refusing to choose or replace one")
             if not existing:
+                if (self.config.DUPLICATE_INCOMING_ROOT and self.config.DUPLICATE_LIBRARY_ROOT
+                        and self.whisparr_scene.statistics.movieFileCount > 0):
+                    raise DuplicateReview("Whisparr file counts disagree; incoming file retained")
                 self.import_stash_file()
                 existing = self._movie_files()
                 if len(existing) != 1:
                     raise ManualImportError("Import completed without exactly one registered movie file")
             else:
+                if case := DuplicateImports(self.config).inspect(self, existing[0]):
+                    self.report_duplicate(case)
+                    logger.info("Verified local duplicate %s; kept incoming file for review", case["id"])
+                    return "Duplicate"
                 logger.info("Whisparr already owns a file; skipping re-import and replacement")
                 self.report("import.already_registered", "ok", "Whisparr already has this file")
             if self.rename:
@@ -961,6 +1009,9 @@ def process_single_scene(config, scene_id, transfer_id=None, reporter=None):
         logger.exception("Unexpected error fetching scene: %s", e)
         report("sync.failed", "failed", "Could not read the scene from Stash")
         return "Failed"
+    if len(scene.stashdb_identifiers()) > 1:
+        report("sync.failed", "failed", "Ambiguous StashDB identity; incoming file retained")
+        return "Held"
     if scene.stashdb_id is None:
         logger.info("Waiting for a StashDB ID for %s", scene.title)
         report("sync.skipped", "ok", "Waiting for a StashDB ID")
@@ -973,10 +1024,17 @@ def process_single_scene(config, scene_id, transfer_id=None, reporter=None):
         )
         report("sync.skipped", "ok", "Scene has an ignored tag")
         return "SkippedTag"
-    whisparr = WhisparrInterface(config=config, stash_scene=scene, report=report)
+    whisparr = WhisparrInterface(
+        config=config, stash_scene=scene, report=report,
+        report_duplicate=lambda case: reporter.duplicate_report(case, transfer_id),
+    )
     try:
-        whisparr.process_scene()
+        if whisparr.process_scene() == "Duplicate":
+            return "Duplicate"
         logger.info("Scene processing completed successfully.")
+    except DuplicateReview as error:
+        report("sync.failed", "failed", str(error))
+        return "Held"
     except WhisparrError as e:
         logger.exception("Whisparr processing error: %s", e)
         if e.__cause__ is not None or str(e).startswith("HTTP "):
@@ -1046,6 +1104,88 @@ def bulk_processor(config: "PluginConfig") -> None:
     logger.info("Bulk run finished: %s. Results: %s", outcomes, bulk_results)
 
 
+def verify_duplicate_for_cleanup(config, stash, case):
+    current = stash.find_scene(int(case["scene_id"]))
+    if not current:
+        raise DuplicateReview("Stash scene is no longer available")
+    scene = StashSceneModel(**current, stashdb_endpoint_substr=config.STASHDB_ENDPOINT_SUBSTR)
+    if scene.stashdb_identifiers() != {case["stashdb_id"]} or scene.paths != [Path(case["incoming"])]:
+        raise DuplicateReview("Stash scene identity or attached files changed")
+    references = stash.find_scenes(
+        f={"path": {"value": case["incoming"], "modifier": "EQUALS"}},
+        filter={"per_page": 2}, fragment="id files { path }", get_count=True,
+    )
+    count, scenes = references
+    if (count != 1 or len(scenes) != 1 or str(scenes[0]["id"]) != case["scene_id"]
+            or [file["path"] for file in scenes[0]["files"]] != [case["incoming"]]):
+        raise DuplicateReview("Incoming path has shared or uncertain Stash references")
+    sync = WhisparrInterface(config, scene)
+    sync.whisparr_scene = sync.find_existing_scene()
+    if not sync.whisparr_scene or sync.whisparr_scene.id != case["movie_id"]:
+        raise DuplicateReview("Whisparr no longer reports the verified scene")
+    registered = sync._movie_files()
+    if (len(registered) != 1 or registered[0]["id"] != case["movie_file_id"]
+            or not registered[0].get("path")
+            or local_library_path(config, registered[0]["path"]) != Path(case["existing"])):
+        raise DuplicateReview("Whisparr library registration changed")
+
+
+def cleanup_duplicates(config):
+    reporter = CoreReporter(config)
+    if not reporter.endpoint or not config.DUPLICATE_DELETE_ENABLED:
+        return
+    duplicates = DuplicateImports(config)
+    duplicates.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    url = reporter.endpoint.removesuffix("/events") + "/duplicates/poll"
+    with (duplicates.directory / "cleanup.lock").open("a") as lock, requests.Session() as session:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        session.trust_env = False
+
+        def poll(**result):
+            return reporter.post(session, url, json.dumps({"instance": reporter.instance, **result}).encode())
+
+        status, batch = poll()
+        if status != 200:
+            return
+        stash = None
+
+        def verify(case):
+            nonlocal stash
+            try:
+                if stash is None:
+                    stash = StashHelpers.open_conn()
+                verify_duplicate_for_cleanup(config, stash, case)
+            except DuplicateReview:
+                raise
+            except Exception:
+                raise DuplicateReview("Could not independently verify Stash and Whisparr") from None
+
+        for key in batch.get("cases", []):
+            if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key):
+                continue
+            try:
+                case = json.loads((duplicates.directory / (key + ".json")).read_text())
+                if case["id"] != key or case["instance"] != reporter.instance:
+                    raise DuplicateReview("Case ID does not match this Stash installation")
+                lock_id = hashlib.sha256(
+                    f"{config.WHISPARR_URL.rstrip('/')}|{case['stashdb_id']}".encode()
+                ).hexdigest()
+                with (config.STATE_DIRECTORY / (lock_id + ".lock")).open("a") as scene_lock:
+                    try:
+                        fcntl.flock(scene_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue
+                    duplicates.delete(case, verify)
+                poll(id=key, result="deleted", message="Verified incoming duplicate removed")
+            except DuplicateReview as error:
+                poll(id=key, result="blocked", message=str(error)[:200])
+            except (OSError, ValueError, KeyError):
+                poll(id=key, result="blocked", message="Local file or case could not be revalidated")
+
+
 def main(
     scene_id: Optional[int] = None,
     dev: Optional[bool] = False,
@@ -1060,6 +1200,12 @@ def main(
     if args.get("mode") == "health":
         report_health(config)
         CoreReporter(config).flush(budget=4, show_progress=True)
+        return
+    if args.get("mode") == "duplicate-cleanup":
+        try:
+            cleanup_duplicates(config)
+        except (OSError, ValueError):
+            logger.warning("Core duplicate cleanup is unavailable; decisions retained")
         return
     if args.get("mode") == "core-reports":
         CoreReporter(config).flush(budget=20, show_progress=True)
