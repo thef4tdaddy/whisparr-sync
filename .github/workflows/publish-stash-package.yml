@@ -1,0 +1,29 @@
+name: Publish Whisparr Sync to Stash
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'plugins/whisparr-sync/**'
+      - '.github/workflows/publish-stash-package.yml'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  dispatch:
+    if: github.repository == 'thef4tdaddy/whisparr-sync' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Trigger the shared Stash catalog publisher
+        env:
+          GH_TOKEN: ${{ secrets.STASH_PUBLISH_DISPATCH_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::Set STASH_PUBLISH_DISPATCH_TOKEN with Actions write access to the stash-curator repository."
+            exit 1
+          fi
+          gh api --method POST \
+            repos/thef4tdaddy/stash-curator/actions/workflows/whisparr-source.yml/dispatches \
+            -f ref=main
